@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>部室予約</title>
+<style>
+  body { margin:0; font-family:sans-serif; background:#f4f7f8; color:#1c2b31; }
+  header { background:#1f4e5f; color:#fff; padding:12px 16px; font-weight:bold; }
+  main { padding:12px 16px 40px; max-width:520px; margin:auto; }
+  nav { display:flex; gap:6px; overflow-x:auto; padding-bottom:8px; }
+  nav button { flex:0 0 auto; background:#dbe9ee; color:#1c2b31; }
+  nav button.on { background:#1f4e5f; color:#fff; }
+  button, input, select { font-size:15px; border-radius:8px; border:0; padding:9px 12px; }
+  button { background:#2e7d32; color:#fff; }
+  button.cancel { background:#c0392b; }
+  input { width:100%; box-sizing:border-box; border:1px solid #bbb; margin-bottom:10px; }
+  select { border:1px solid #bbb; }
+  .card { background:#fff; border-radius:10px; padding:12px; margin-bottom:10px; border-left:6px solid #2e7d32; }
+  .card.full { border-left-color:#c0392b; }
+  .card.part { border-left-color:#e0a800; }
+  .card.closed { border-left-color:#999; opacity:.6; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:8px; }
+  #msg { padding:8px 16px; background:#fff4ce; display:none; }
+</style>
+</head>
+<body>
+<header>部室予約 <span id="who"></span></header>
+<div id="msg"></div>
+<main id="app">読み込み中…</main>
+
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script>
+// ▼▼ ここを自分のものに書き換える ▼▼
+const LIFF_ID = 'ここにLIFF ID';
+const GAS_URL = 'ここにGASのウェブアプリURL';
+// ▲▲▲
+
+let state = null, tab = null, team = '', busy = false;
+const app = document.getElementById('app');
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function show(text) {
+  const m = document.getElementById('msg');
+  m.textContent = text || '';
+  m.style.display = text ? 'block' : 'none';
+}
+function label(date) {
+  const d = new Date(date + 'T00:00:00Z');
+  return (d.getUTCMonth() + 1) + '/' + d.getUTCDate() + '(' + '日月火水木金土'[d.getUTCDay()] + ')';
+}
+
+async function call(data, quiet) {
+  if (busy) return;
+  busy = true;
+  if (!quiet) show('通信中…');
+  try {
+    data.idToken = liff.getIDToken();
+    const res = await (await fetch(GAS_URL, { method: 'POST', body: JSON.stringify(data) })).json();
+    if (!res.ok) {
+      // ログインの期限切れは、1回だけ自動でログインし直す
+      if (res.error === 'AUTH' && !sessionStorage.getItem('relogin')) {
+        sessionStorage.setItem('relogin', '1');
+        liff.logout();
+        liff.login({ redirectUri: location.href });
+        return;
+      }
+      show(res.error === 'AUTH' ? 'ログインを確認できません。画面を開き直してください。' : res.error);
+      return;
+    }
+    sessionStorage.removeItem('relogin');
+    state = res;
+    if (!quiet) show('');
+    render();
+  } catch (e) {
+    if (!quiet) show('通信に失敗しました。予約状況を確認してからやり直してください。');
+  } finally {
+    busy = false;
+  }
+}
+
+function render() {
+  app.textContent = '';
+  if (!state.registered) return renderRegister();
+  document.getElementById('who').textContent = '｜' + state.name + (state.admin ? '(管理者)' : '');
+  if (tab !== 'mine' && !state.days.some(d => d.date === tab)) tab = state.days.length ? state.days[0].date : 'mine';
+
+  const nav = el('nav');
+  [['mine', '自分の予約']].concat(state.days.map(d => [d.date, label(d.date)])).forEach(([key, text]) => {
+    const b = el('button', text, key === tab ? 'on' : '');
+    b.onclick = () => { tab = key; show(''); render(); };
+    nav.appendChild(b);
+  });
+  app.appendChild(nav);
+  if (tab === 'mine') return renderMine();
+
+  const input = el('input');
+  input.placeholder = '団体名(バンド名・班名など)';
+  input.value = team;
+  input.oninput = () => team = input.value;
+  app.appendChild(input);
+
+  const day = state.days.find(d => d.date === tab);
+  day.slots.forEach((slot, s) => app.appendChild(slotCard(day.date, slot, s)));
+}
+
+function slotCard(date, slot, s) {
+  const used = slot.bookings.length;
+  const cls = slot.past || slot.count === 0 ? 'closed' : used >= slot.count ? 'full' : used ? 'part' : '';
+  const card = el('div', null, 'card ' + cls);
+  card.appendChild(el('b', slot.time + (slot.count > 1 ? '(' + slot.count + '組まで)' : '')));
+
+  slot.bookings.forEach(b => {
+    const row = el('div', null, 'row');
+    row.appendChild(el('span', b.team + '(' + b.name + ')'));
+    if (state.admin || (b.mine && !slot.past)) row.appendChild(cancelButton(b, date, slot));
+    card.appendChild(row);
+  });
+
+  if (slot.count === 0) card.appendChild(el('div', '使用不可', 'row'));
+  if (!slot.past && used < slot.count) {
+    const row = el('div', null, 'row');
+    row.appendChild(el('span', '空き ' + (slot.count - used)));
+    const b = el('button', '予約する');
+    b.onclick = () => {
+      if (!team.trim()) { show('先に団体名を入力してください。'); scrollTo(0, 0); return; }
+      if (confirm(label(date) + ' ' + slot.time + '\n' + team + ' で予約しますか?')) {
+        call({ action: 'book', date: date, slot: s, team: team });
+      }
+    };
+    row.appendChild(b);
+    card.appendChild(row);
+  }
+
+  if (state.admin && !slot.past) {
+    const row = el('div', null, 'row');
+    row.appendChild(el('span', '管理者:この枠の組数'));
+    const sel = el('select');
+    [0, 1, 2, 3].forEach(n => {
+      const o = el('option', n === 0 ? '使用不可' : n + '組');
+      o.value = n;
+      o.selected = n === slot.count;
+      sel.appendChild(o);
+    });
+    sel.onchange = () => call({ action: 'split', date: date, slot: s, count: Number(sel.value) }).then(render);
+    row.appendChild(sel);
+    card.appendChild(row);
+  }
+  return card;
+}
+
+function cancelButton(b, date, slot) {
+  const btn = el('button', 'キャンセル', 'cancel');
+  btn.onclick = () => {
+    if (confirm(label(date) + ' ' + slot.time + '\n' + b.team + ' の予約を取り消しますか?')) {
+      call({ action: 'cancel', id: b.id });
+    }
+  };
+  return btn;
+}
+
+function renderMine() {
+  let found = false;
+  state.days.forEach(day => day.slots.forEach(slot => slot.bookings.filter(b => b.mine).forEach(b => {
+    found = true;
+    const card = el('div', null, 'card');
+    card.appendChild(el('b', label(day.date) + ' ' + slot.time));
+    const row = el('div', null, 'row');
+    row.appendChild(el('span', b.team));
+    if (!slot.past || state.admin) row.appendChild(cancelButton(b, day.date, slot));
+    card.appendChild(row);
+    app.appendChild(card);
+  })));
+  if (!found) app.appendChild(el('p', '予約はありません。日付を選んで予約してください。'));
+}
+
+function renderRegister() {
+  app.appendChild(el('p', '初回のみ、部員登録をしてください。'));
+  const name = el('input');
+  name.placeholder = '氏名(フルネーム)';
+  const pass = el('input');
+  pass.placeholder = '部の合言葉';
+  const b = el('button', '登録する');
+  b.onclick = () => call({ action: 'register', name: name.value, pass: pass.value });
+  app.append(name, pass, b);
+}
+
+liff.init({ liffId: LIFF_ID }).then(() => {
+  if (!liff.isLoggedIn()) return liff.login({ redirectUri: location.href });
+  call({ action: 'list' });
+  // 他の人の予約を反映する(30秒ごと。入力中は画面を書き換えない)
+  setInterval(() => {
+    const typing = /INPUT|SELECT/.test(document.activeElement.tagName);
+    if (!document.hidden && !typing && state && state.registered) call({ action: 'list' }, true);
+  }, 30000);
+}).catch(e => show('LINEの初期化に失敗しました:' + e.message));
+</script>
+</body>
+</html>
